@@ -1,0 +1,40 @@
+# CI: lint, typecheck, smoketests, and a plugin bundle on every push and PR.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - run: npm ci
+
+      - name: Lint
+        run: make lint
+
+      - name: Typecheck
+        run: make check
+
+      - name: Smoketests
+        run: make test
+
+      - name: Build plugin bundle
+        run: make plugins/fetch-url/main.js
+
+      - name: Upload installable bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: volvelle-fetch-url-${{ github.sha }}
+          path: |
+            plugins/fetch-url/main.js
+            manifest.json
