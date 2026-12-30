@@ -8,6 +8,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Added
 
+- Editor context menu item `Queue URL via spool` when the selection or the cursor line holds a URL.
+- Optional Queue on link click setting: a left click on an external link then queues the URL instead of opening the browser. A click with a modifier key keeps the browser.
 - Volvelle Fetch URL plugin: queue an arbitrary URL from the editor as one `reader/fetch` spool job (reader.md §9.1) plus one PENDING `var/cache/url.tsv` row (§4), with the reversible notice of §5.8 (Undo while the toast is visible removes the job and restores the row).
 - Honest degradation: `[ QUEUED: NO SPOOLER ]` when `spool/ctl` is absent, `Already queued for fetch` on a pending row, `Already saved` on cached rows, re-enqueue over tombstones, and a polite refusal when the route holds 32 pending files.
 - Vendored pure modules with provenance headers: URL normalization and FNV-1a 64 (`lib/urlnorm.js`) and the spool message writer (`lib/spoolmsg.js`) from volvelle-gateway, plus the spec-derived `url.tsv` codec (`lib/urltsv.js`).

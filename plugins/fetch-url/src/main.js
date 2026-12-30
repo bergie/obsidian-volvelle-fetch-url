@@ -62,6 +62,8 @@ export function firstUrlIn(text) {
  * @property {string} workingRoot - Absolute path (gateway mode) or
  *   vault-relative directory (vault mode). Empty means the vault root.
  * @property {string} originNode - `origin_node` stamped on spool jobs.
+ * @property {boolean} queueOnLinkClick - Intercept left clicks on
+ *   external links and queue them (replaces opening the browser).
  */
 
 /**
@@ -81,13 +83,15 @@ export default class VolvelleFetchUrlPlugin extends Plugin {
 	async onload() {
 		/** @type {VolvelleFetchUrlSettings} */
 		this.settings = Object.assign(
-			{ workingRoot: "", originNode: "obsidian" },
+			{ workingRoot: "", originNode: "obsidian", queueOnLinkClick: false },
 			await this.loadData(),
 		);
 		/** @type {ReturnType<typeof createBackend>} */
 		this.backend = createBackend(this.app, this.settings);
 		/** @type {QueuedJob | null} */
 		this.lastQueue = null;
+		/** @type {(() => void)[]} */
+		this.clickDetachers = [];
 
 		this.addCommand({
 			id: "queue-url-fetch",
@@ -96,7 +100,40 @@ export default class VolvelleFetchUrlPlugin extends Plugin {
 			callback: () => this.openPrompt(),
 		});
 
+		this.registerEvent(
+			this.app.workspace.on("editor-menu", (menu, editor, view) => {
+				const selection = editor.getSelection();
+				const line = editor.getLine(editor.getCursor().line);
+				const url = firstUrlIn(selection) || firstUrlIn(line);
+				if (!url) return;
+				menu.addItem((item) => {
+					item
+						.setTitle("Queue URL via spool")
+						.setIcon("download")
+						.onClick(() =>
+							this.queueUrl(url, view?.file ?? null).catch(() => {}),
+						);
+				});
+			}),
+		);
+
+		this.registerEvent(
+			this.app.workspace.on("active-leaf-change", () => {
+				this.bindClickInterception();
+			}),
+		);
+		this.registerEvent(
+			this.app.workspace.on("layout-change", () => {
+				this.bindClickInterception();
+			}),
+		);
+		this.bindClickInterception();
+
 		this.addSettingTab(new VolvelleFetchUrlSettingTab(this.app, this));
+	}
+
+	onunload() {
+		this.unbindClicks();
 	}
 
 	/**
@@ -127,6 +164,45 @@ export default class VolvelleFetchUrlPlugin extends Plugin {
 		new QueueUrlModal(this.app, prefill, (url) => {
 			this.queueUrl(url, view?.file ?? null).catch(() => {});
 		}).open();
+	}
+
+	/**
+	 * Bind the optional external-link click interception to the active
+	 * markdown view. The handler checks the setting at click time, so a
+	 * settings toggle needs no rebind. Off by default: it replaces
+	 * opening the browser.
+	 */
+	bindClickInterception() {
+		this.unbindClicks();
+		if (!this.settings.queueOnLinkClick) return;
+		const view = this.app.workspace.getActiveViewOfType(MarkdownView);
+		if (!view?.contentEl) return;
+		const handler = (/** @type {MouseEvent} */ event) => {
+			// A modifier click keeps the native open-in-browser path.
+			if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) {
+				return;
+			}
+			const target = /** @type {HTMLElement | null} */ (event.target);
+			const anchor = target?.closest?.("a.external-link, a[href]");
+			const href = anchor?.getAttribute?.("href") ?? "";
+			const url = firstUrlIn(href);
+			if (!url) return;
+			event.preventDefault();
+			event.stopPropagation();
+			return this.queueUrl(url, view.file).catch(() => {});
+		};
+		view.contentEl.addEventListener("click", handler, true);
+		this.clickDetachers.push(() =>
+			view.contentEl.removeEventListener("click", handler, true),
+		);
+	}
+
+	/**
+	 * Detach every click-interception listener.
+	 */
+	unbindClicks() {
+		for (const detach of this.clickDetachers) detach();
+		this.clickDetachers = [];
 	}
 
 	// ------------------------------------------------------------ queueing
@@ -376,6 +452,20 @@ class VolvelleFetchUrlSettingTab extends PluginSettingTab {
 					.onChange(async (value) => {
 						this.plugin.settings.originNode = value.trim() || "obsidian";
 						await this.plugin.saveSettings();
+					}),
+			);
+		new Setting(containerEl)
+			.setName("Queue on link click")
+			.setDesc(
+				"A left click on an external link queues the URL instead of opening the browser. A click with a modifier key still opens the browser. Default: off.",
+			)
+			.addToggle((toggle) =>
+				toggle
+					.setValue(this.plugin.settings.queueOnLinkClick)
+					.onChange(async (value) => {
+						this.plugin.settings.queueOnLinkClick = value;
+						await this.plugin.saveSettings();
+						this.plugin.bindClickInterception();
 					}),
 			);
 	}

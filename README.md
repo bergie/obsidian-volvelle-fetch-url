@@ -50,6 +50,14 @@ The file contracts are byte-identical in both modes. Without a gateway, jobs wai
 | --- | --- |
 | Queue URL for later reading | Opens a prompt. The prompt starts with the first URL in the selection or the current line. |
 
+Right-click in the editor shows `Queue URL via spool` when the selection or the cursor line holds a URL. In reading view, right-click has no queue action. Use the command palette there.
+
+## Settings
+
+| Setting | Meaning |
+| --- | --- |
+| Queue on link click | A left click on an external link queues the URL instead of opening the browser. A click with a modifier key still opens the browser. Default: off |
+
 ## Related plugins
 
 - [obsidian-volvelle-annotations](https://github.com/bergie/obsidian-volvelle-annotations): Annotations in Volvelle recfile sidecars. The plugin never edits the note text.

@@ -80,6 +80,60 @@ class Modal {
 	close() {}
 }
 
+class FakeMenuItem {
+	constructor() {
+		this.title = "";
+		this.icon = "";
+		this.onClickFn = null;
+	}
+	setTitle(title) {
+		this.title = title;
+		return this;
+	}
+	setIcon(icon) {
+		this.icon = icon;
+		return this;
+	}
+	onClick(fn) {
+		this.onClickFn = fn;
+		return this;
+	}
+	async run() {
+		await this.onClickFn();
+	}
+}
+
+class FakeMenu {
+	constructor() {
+		this.items = [];
+	}
+	addItem(build) {
+		const item = new FakeMenuItem();
+		build(item);
+		this.items.push(item);
+	}
+}
+
+/** contentEl stand-in for the click-interception tests. */
+class MockClickEl {
+	constructor() {
+		this.handlers = new Map();
+	}
+	addEventListener(type, handler) {
+		const set = this.handlers.get(type) ?? new Set();
+		set.add(handler);
+		this.handlers.set(type, set);
+	}
+	removeEventListener(type, handler) {
+		this.handlers.get(type)?.delete(handler);
+	}
+	async fire(type, event) {
+		for (const handler of [...(this.handlers.get(type) ?? [])]) {
+			await handler(event);
+		}
+	}
+}
+
 class PluginSettingTab {}
 class Setting {
 	setName() {
@@ -255,7 +309,7 @@ const TABLE = [
 
 /**
  * @param {{ withSpooler?: boolean, table?: string }} [options]
- * @returns {Promise<{plugin: any, adapter: MockAdapter, file: TFile}>}
+ * @returns {Promise<{plugin: any, adapter: MockAdapter, file: TFile, listeners: Map<string, ((...args: any[]) => unknown)[]>, activeRef: {view: any}}>}
  */
 async function makePlugin(options = {}) {
 	const adapter = new MockAdapter();
@@ -263,14 +317,25 @@ async function makePlugin(options = {}) {
 	if (options.table !== undefined)
 		adapter.seedFile("var/cache/url.tsv", options.table);
 	const file = new TFile("notes/a.md");
+	/** @type {Map<string, ((...args: any[]) => unknown)[]>} */
+	const listeners = new Map();
+	const activeRef = { view: null };
 	const app = {
 		vault: { adapter },
-		workspace: { on: () => {}, getActiveViewOfType: () => null },
+		workspace: {
+			on: (name, handler) => {
+				const arr = listeners.get(name) ?? [];
+				arr.push(handler);
+				listeners.set(name, arr);
+				return handler;
+			},
+			getActiveViewOfType: () => activeRef.view,
+		},
 		commands: [],
 	};
 	const plugin = new bundle.default(app, { id: "volvelle-fetch-url" });
 	await plugin.onload();
-	return { plugin, adapter, file };
+	return { plugin, adapter, file, listeners, activeRef };
 }
 
 // ---------------------------------------------------------------- tests
@@ -445,4 +510,101 @@ await test("prefill: extracts the first URL, stripping prose punctuation", () =>
 		bundle.firstUrlIn("(parenthetical https://example.com/wiki/A)"),
 		"https://example.com/wiki/A",
 	);
+});
+
+await test("context menu: offers queueing when the line holds a URL", async () => {
+	const { adapter, listeners, file } = await makePlugin({
+		withSpooler: true,
+		table: TABLE,
+	});
+	const handlers = listeners.get("editor-menu") ?? [];
+	assert.equal(handlers.length, 1);
+	const menu = new FakeMenu();
+	const editor = {
+		getSelection: () => "",
+		getCursor: () => ({ line: 0, ch: 0 }),
+		getLine: () => "see https://example.com/Path here",
+	};
+	for (const handler of handlers) handler(menu, editor, { file });
+	assert.equal(menu.items.length, 1);
+	assert.equal(menu.items[0].title, "Queue URL via spool");
+	await menu.items[0].run();
+	const job = await adapter.read("spool/out/fetch/00000001.msg");
+	assert.ok(job.includes("\nurl: https://example.com/Path\n"));
+});
+
+await test("context menu: no item when the line holds no URL", async () => {
+	const { listeners } = await makePlugin({ withSpooler: true, table: TABLE });
+	const menu = new FakeMenu();
+	const editor = {
+		getSelection: () => "",
+		getCursor: () => ({ line: 0, ch: 0 }),
+		getLine: () => "plain prose",
+	};
+	for (const handler of listeners.get("editor-menu") ?? []) {
+		handler(menu, editor, { file: null });
+	}
+	assert.equal(menu.items.length, 0);
+});
+
+await test("link click: queues the URL and stops the browser path", async () => {
+	const { plugin, adapter, activeRef, listeners, file } = await makePlugin({
+		withSpooler: true,
+		table: TABLE,
+	});
+	plugin.settings.queueOnLinkClick = true;
+	const contentEl = new MockClickEl();
+	activeRef.view = { file, contentEl };
+	for (const handler of listeners.get("active-leaf-change") ?? []) handler();
+	const prevented = [];
+	const anchor = { getAttribute: () => "https://example.com/Path" };
+	const event = {
+		target: { closest: () => anchor },
+		preventDefault: () => prevented.push(1),
+		stopPropagation: () => {},
+		metaKey: false,
+		ctrlKey: false,
+		shiftKey: false,
+		altKey: false,
+	};
+	await contentEl.fire("click", event);
+	assert.ok(adapter.files.has("spool/out/fetch/00000001.msg"));
+	assert.equal(prevented.length, 1);
+});
+
+await test("link click: a modifier click keeps the browser path", async () => {
+	const { plugin, adapter, activeRef, listeners, file } = await makePlugin({
+		withSpooler: true,
+		table: TABLE,
+	});
+	plugin.settings.queueOnLinkClick = true;
+	const contentEl = new MockClickEl();
+	activeRef.view = { file, contentEl };
+	for (const handler of listeners.get("active-leaf-change") ?? []) handler();
+	const anchor = { getAttribute: () => "https://example.com/Path" };
+	const event = {
+		target: { closest: () => anchor },
+		preventDefault: () => {},
+		stopPropagation: () => {},
+		metaKey: true,
+		ctrlKey: false,
+		shiftKey: false,
+		altKey: false,
+	};
+	await contentEl.fire("click", event);
+	assert.equal(
+		[...adapter.files.keys()].filter((k) => k.endsWith(".msg")).length,
+		0,
+	);
+});
+
+await test("link click: interception stays off by default", async () => {
+	const { activeRef, listeners, file } = await makePlugin({
+		withSpooler: true,
+		table: TABLE,
+	});
+	const contentEl = new MockClickEl();
+	activeRef.view = { file, contentEl };
+	for (const handler of listeners.get("active-leaf-change") ?? []) handler();
+	assert.equal(contentEl.handlers.size, 0);
 });
