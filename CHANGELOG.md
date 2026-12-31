@@ -6,6 +6,21 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+
+- One Volvelle action per link, chosen from the `var/cache/url.tsv` state: `Open local copy` for a saved URL (prio 1–4, opens the target file natively), a disabled `Fetch pending` marker for a queued row, and `Request fetch` for a miss or tombstone (§5.8 re-enqueue). The action appears in the external-URL context menu (`url-menu`, Obsidian ≥1.5.1 — mobile long-press and desktop right-click on a rendered link), in the editor context menu, and as the `Open local copy of URL` command with a prompt.
+- Honest open states: a pending row notices `Fetch pending`, a tombstone or miss notices `Not fetched yet: <url>`, a stale row notices `Saved file missing: <target>` instead of letting `openLinkText` create an empty file, and a gateway-mode target (outside the vault) notices its path.
+- Resolve-then-open-or-queue link clicks (with the existing Open or queue on link click setting): a click opens the fetched copy when saved, reports a pending fetch, and queues the URL otherwise (§5.8 tombstone re-enqueue unchanged).
+- Synchronous row cache for menu building: refreshed on load, on `active-leaf-change`, after queue/undo writes, and on vault `modify`/`rename`/`delete` events for the table path (vault mode, where gateway syncs land). Menu builders are synchronous; every click-time action still re-reads the table, so a stale cache degrades to the honest notices, never a wrong write.
+
+### Fixed
+
+- Backend selection now treats only absolute working roots (including `~` and Windows drive forms) as gateway mode, matching the setting's description; a vault-relative root stays vault mode on desktop.
+
+### Changed
+
+- Backends expose `mode` and `vaultPath()`: vault targets resolve to openable vault paths, gateway targets report `null` so callers degrade honestly.
+
 ## [0.2.0] - 2026-12-30
 
 ### Added
