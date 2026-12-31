@@ -3,8 +3,11 @@
  * inventory). Queues an arbitrary URL from the editor into the Volvelle
  * deferred-fetch pipeline: reader.md §4 normalization, one
  * `spool/out/fetch/<seq>.msg` job (§9.1), one PENDING `url.tsv` row (§4),
- * and a reversible notice (§5.8). The plugin never fetches anything
- * itself: ROMs request, gateways fetch (utility.md §7.6).
+ * and a reversible notice (§5.8). A click or command on a URL the cache
+ * already holds opens the fetched Markdown natively (§5.8: local
+ * availability is always checked before anything queues). The plugin
+ * never fetches anything itself: ROMs request, gateways fetch
+ * (utility.md §7.6).
  */
 
 import {
@@ -29,6 +32,8 @@ import {
 	renderUrlTsv,
 	upsertRow,
 } from "../../../lib/urltsv.js";
+
+/** @typedef {import('../../../lib/urltsv.js').UrlRow} UrlRow */
 
 const FETCH_ROUTE = "spool/out/fetch";
 const URL_TSV_PATH = "var/cache/url.tsv";
@@ -63,7 +68,8 @@ export function firstUrlIn(text) {
  *   vault-relative directory (vault mode). Empty means the vault root.
  * @property {string} originNode - `origin_node` stamped on spool jobs.
  * @property {boolean} queueOnLinkClick - Intercept left clicks on
- *   external links and queue them (replaces opening the browser).
+ *   external links: open the fetched copy when the cache holds one,
+ *   queue the URL otherwise (replaces opening the browser).
  */
 
 /**
@@ -88,6 +94,9 @@ export default class VolvelleFetchUrlPlugin extends Plugin {
 		);
 		/** @type {ReturnType<typeof createBackend>} */
 		this.backend = createBackend(this.app, this.settings);
+		/** @type {Map<string, UrlRow>} */
+		this.rowCache = new Map();
+		await this.refreshRowCache();
 		/** @type {QueuedJob | null} */
 		this.lastQueue = null;
 		/** @type {(() => void)[]} */
@@ -100,31 +109,58 @@ export default class VolvelleFetchUrlPlugin extends Plugin {
 			callback: () => this.openPrompt(),
 		});
 
+		this.addCommand({
+			id: "open-fetched-copy",
+			name: "Open local copy of URL",
+			icon: "book-open",
+			callback: () => this.openFetchedPrompt(),
+		});
+
 		this.registerEvent(
-			this.app.workspace.on("editor-menu", (menu, editor, view) => {
+			this.app.workspace.on("editor-menu", (menu, editor, _view) => {
 				const selection = editor.getSelection();
 				const line = editor.getLine(editor.getCursor().line);
 				const url = firstUrlIn(selection) || firstUrlIn(line);
 				if (!url) return;
-				menu.addItem((item) => {
-					item
-						.setTitle("Queue URL via spool")
-						.setIcon("download")
-						.onClick(() =>
-							this.queueUrl(url, view?.file ?? null).catch(() => {}),
-						);
-				});
+				this.extendUrlMenu(menu, url);
+			}),
+		);
+		this.registerEvent(
+			this.app.workspace.on("url-menu", (menu, url) => {
+				// The external-URL context menu (Obsidian ≥1.5.1): desktop
+				// right-click and mobile long-press on a rendered link.
+				this.extendUrlMenu(menu, url);
 			}),
 		);
 
 		this.registerEvent(
 			this.app.workspace.on("active-leaf-change", () => {
 				this.bindClickInterception();
+				this.refreshRowCache();
 			}),
 		);
 		this.registerEvent(
 			this.app.workspace.on("layout-change", () => {
 				this.bindClickInterception();
+			}),
+		);
+		// Vault-mode cache invalidation: the working root lives inside
+		// the vault, so gateway syncs and cross-device queue writes
+		// surface as vault events for the table path.
+		this.registerEvent(
+			this.app.vault.on("modify", (file) => {
+				this.onVaultPathEvent(file.path);
+			}),
+		);
+		this.registerEvent(
+			this.app.vault.on("rename", (file, oldPath) => {
+				this.onVaultPathEvent(file.path);
+				this.onVaultPathEvent(oldPath);
+			}),
+		);
+		this.registerEvent(
+			this.app.vault.on("delete", (file) => {
+				this.onVaultPathEvent(file.path);
 			}),
 		);
 		this.bindClickInterception();
@@ -141,6 +177,7 @@ export default class VolvelleFetchUrlPlugin extends Plugin {
 	 */
 	rebuildBackend() {
 		this.backend = createBackend(this.app, this.settings);
+		this.refreshRowCache();
 	}
 
 	async saveSettings() {
@@ -161,16 +198,38 @@ export default class VolvelleFetchUrlPlugin extends Plugin {
 			const line = view.editor.getLine(view.editor.getCursor().line);
 			prefill = firstUrlIn(selection) || firstUrlIn(line);
 		}
-		new QueueUrlModal(this.app, prefill, (url) => {
+		new UrlPromptModal(this.app, prefill, (url) => {
 			this.queueUrl(url, view?.file ?? null).catch(() => {});
 		}).open();
+	}
+
+	/**
+	 * Open the fetched-copy prompt, prefilled with the first URL in the
+	 * active selection or the current cursor line.
+	 */
+	openFetchedPrompt() {
+		const view = this.app.workspace.getActiveViewOfType(MarkdownView);
+		let prefill = "";
+		if (view) {
+			const selection = view.editor.getSelection();
+			const line = view.editor.getLine(view.editor.getCursor().line);
+			prefill = firstUrlIn(selection) || firstUrlIn(line);
+		}
+		new UrlPromptModal(
+			this.app,
+			prefill,
+			(url) => {
+				this.openFetchedCopy(url).catch(() => {});
+			},
+			{ title: "Open local copy of URL", button: "Open" },
+		).open();
 	}
 
 	/**
 	 * Bind the optional external-link click interception to the active
 	 * markdown view. The handler checks the setting at click time, so a
 	 * settings toggle needs no rebind. Off by default: it replaces
-	 * opening the browser.
+	 * opening the browser with resolve-then-open-or-queue.
 	 */
 	bindClickInterception() {
 		this.unbindClicks();
@@ -189,7 +248,7 @@ export default class VolvelleFetchUrlPlugin extends Plugin {
 			if (!url) return;
 			event.preventDefault();
 			event.stopPropagation();
-			return this.queueUrl(url, view.file).catch(() => {});
+			return this.onLinkClick(url, view.file).catch(() => {});
 		};
 		view.contentEl.addEventListener("click", handler, true);
 		this.clickDetachers.push(() =>
@@ -203,6 +262,175 @@ export default class VolvelleFetchUrlPlugin extends Plugin {
 	unbindClicks() {
 		for (const detach of this.clickDetachers) detach();
 		this.clickDetachers = [];
+	}
+
+	// -------------------------------------------------------- open fetched
+
+	/**
+	 * Re-read `var/cache/url.tsv` into the synchronous row cache. Menu
+	 * builders are synchronous, so the cache decides which single action
+	 * a URL offers (§4). Every click-time action still re-reads the
+	 * table, so a stale cache degrades to the honest notices, never a
+	 * wrong write.
+	 */
+	async refreshRowCache() {
+		const text = await this.backend.readText(URL_TSV_PATH).catch(() => "");
+		this.rowCache = new Map(
+			parseUrlTsv(text).rows.map((row) => [row.hash, row]),
+		);
+	}
+
+	/**
+	 * One vault event for the table path. Gateway mode has no vault
+	 * path and relies on the leaf-change and queue-time refreshes
+	 * instead.
+	 *
+	 * @param {string} path
+	 */
+	onVaultPathEvent(path) {
+		const vaultPath = this.backend?.vaultPath?.(URL_TSV_PATH);
+		if (vaultPath && vaultPath === path) this.refreshRowCache();
+	}
+
+	/**
+	 * Extend an external-URL context menu with the one Volvelle action
+	 * the table state offers (§5.2 cue semantics): `Open local copy` for
+	 * a saved URL, a disabled `Fetch pending` marker for prio 8,
+	 * `Request fetch` for a miss or tombstone (the §5.8 re-enqueue).
+	 * Shared by `editor-menu` (selection or cursor line) and `url-menu`
+	 * (long-press and right-click on a rendered link). The item acts on
+	 * the cache state; the click-time action re-reads the table, so a
+	 * stale cache notices honestly instead of writing wrongly.
+	 *
+	 * @param {import('obsidian').Menu} menu
+	 * @param {string} url
+	 */
+	extendUrlMenu(menu, url) {
+		const target = firstUrlIn(url ?? "");
+		if (!target) return;
+		const normalized = this.normalize(target);
+		if (!normalized.ok) return;
+		const { urlHash } = normalized.value;
+		const row = this.rowCache.get(urlHash);
+		if (row && row.prio >= 1 && row.prio <= 4) {
+			menu.addItem((item) => {
+				item
+					.setTitle("Open local copy")
+					.setIcon("book-open")
+					.onClick(() => this.openFetchedCopy(target).catch(() => {}));
+			});
+			return;
+		}
+		if (row?.prio === 8) {
+			menu.addItem((item) => {
+				item.setTitle("Fetch pending").setIcon("hourglass").setDisabled(true);
+			});
+			return;
+		}
+		menu.addItem((item) => {
+			item
+				.setTitle("Request fetch")
+				.setIcon("download")
+				.onClick(() =>
+					this.queueUrl(
+						target,
+						this.app.workspace.getActiveFile?.() ?? null,
+					).catch(() => {}),
+				);
+		});
+	}
+
+	/**
+	 * Classify one URL against `var/cache/url.tsv` (§4): `saved` (prio
+	 * 1-4, a local target exists), `pending` (prio 8), `tombstone`
+	 * (prio 9), or `miss`. The click path acts on every state; the
+	 * command and menu paths only open.
+	 *
+	 * @param {string} rawUrl
+	 * @returns {Promise<{ state: "saved" | "pending" | "tombstone" | "miss", row: UrlRow | null, url: string }>}
+	 */
+	async resolveSaved(rawUrl) {
+		const normalized = this.normalize(rawUrl);
+		if (!normalized.ok) {
+			return { state: "miss", row: null, url: "" };
+		}
+		const { url, urlHash } = normalized.value;
+		const table = parseUrlTsv(
+			await this.backend.readText(URL_TSV_PATH).catch(() => ""),
+		);
+		const row = lookupRow(table.rows, urlHash);
+		if (!row) return { state: "miss", row: null, url };
+		if (row.prio >= 1 && row.prio <= 4) return { state: "saved", row, url };
+		if (row.prio === 8) return { state: "pending", row, url };
+		return { state: "tombstone", row, url };
+	}
+
+	/**
+	 * Open one saved row's target in Obsidian. Vault mode opens
+	 * natively; a gateway target lives outside the vault and surfaces
+	 * its path instead. A stale row (GC lag, vault sync behind) notices
+	 * rather than letting `openLinkText` create an empty file.
+	 *
+	 * @param {UrlRow} row
+	 * @returns {Promise<boolean>} whether the target opened
+	 */
+	async openSavedTarget(row) {
+		const vaultPath = this.backend.vaultPath(row.target);
+		if (vaultPath === null) {
+			new Notice(`Saved outside the vault: ${row.target}`);
+			return false;
+		}
+		if (!(await this.backend.exists(row.target))) {
+			new Notice(`Saved file missing: ${row.target}`);
+			return false;
+		}
+		await this.app.workspace.openLinkText(vaultPath, "", false);
+		return true;
+	}
+
+	/**
+	 * Open the fetched copy of one URL: resolve the table, open the
+	 * saved target, and notice honestly on pending, tombstone, and miss.
+	 * The command and menu path; the click path falls through to
+	 * queueing instead (§5.8: the tombstone retry re-enqueues).
+	 *
+	 * @param {string} rawUrl
+	 * @returns {Promise<boolean>} whether a target opened
+	 */
+	async openFetchedCopy(rawUrl) {
+		const resolved = await this.resolveSaved(rawUrl);
+		if (resolved.state === "saved" && resolved.row) {
+			return this.openSavedTarget(resolved.row);
+		}
+		if (resolved.state === "pending") {
+			new Notice("Fetch pending");
+			return false;
+		}
+		new Notice(
+			resolved.url ? `Not fetched yet: ${resolved.url}` : "Not fetched yet",
+		);
+		return false;
+	}
+
+	/**
+	 * One intercepted link click, resolved against `var/cache/url.tsv`:
+	 * a saved URL opens its fetched copy, a pending URL reports its
+	 * state, and a tombstone or miss queues the fetch (§5.8).
+	 *
+	 * @param {string} rawUrl
+	 * @param {import('obsidian').TFile | null} fromFile - Active note.
+	 */
+	async onLinkClick(rawUrl, fromFile) {
+		const resolved = await this.resolveSaved(rawUrl);
+		if (resolved.state === "saved" && resolved.row) {
+			await this.openSavedTarget(resolved.row);
+			return;
+		}
+		if (resolved.state === "pending") {
+			new Notice("Fetch pending");
+			return;
+		}
+		await this.queueUrl(rawUrl, fromFile);
 	}
 
 	// ------------------------------------------------------------ queueing
@@ -268,6 +496,7 @@ export default class VolvelleFetchUrlPlugin extends Plugin {
 		const updated = upsertRow(table.rows, urlHash, 8, `PENDING:${urlHash}`);
 		await this.backend.mkdir("var/cache");
 		await this.backend.writeText(URL_TSV_PATH, renderUrlTsv(updated));
+		await this.refreshRowCache();
 
 		const hasSpooler = await this.backend.exists("spool/ctl");
 		this.lastQueue = { jobPath, urlHash, previous: existing };
@@ -358,6 +587,7 @@ export default class VolvelleFetchUrlPlugin extends Plugin {
 				)
 			: removeRow(table.rows, last.urlHash);
 		await this.backend.writeText(URL_TSV_PATH, renderUrlTsv(rows));
+		await this.refreshRowCache();
 		new Notice(
 			drained
 				? "Job already drained; the queue row was reverted"
@@ -368,22 +598,26 @@ export default class VolvelleFetchUrlPlugin extends Plugin {
 
 /**
  * URL prompt modal. Enter or the button submits; Escape closes (Modal
- * default) and queues nothing.
+ * default) and submits nothing. Title and button come from the caller:
+ * queueing and open-fetched-copy share the shape.
  */
-class QueueUrlModal extends Modal {
+class UrlPromptModal extends Modal {
 	/**
 	 * @param {import('obsidian').App} app
 	 * @param {string} prefill
 	 * @param {(url: string) => void} onSubmit
+	 * @param {{ title?: string, button?: string }} [options]
 	 */
-	constructor(app, prefill, onSubmit) {
+	constructor(app, prefill, onSubmit, options = {}) {
 		super(app);
 		this.prefill = prefill;
 		this.onSubmit = onSubmit;
+		this.title = options.title ?? "Queue URL for later reading";
+		this.button = options.button ?? "Queue";
 	}
 
 	onOpen() {
-		this.contentEl.createEl("h2", { text: "Queue URL for later reading" });
+		this.contentEl.createEl("h2", { text: this.title });
 		const input = this.contentEl.createEl("input", {
 			type: "text",
 			placeholder: "https://example.com/article",
@@ -396,7 +630,7 @@ class QueueUrlModal extends Modal {
 				this.onSubmit(input.value);
 			}
 		});
-		const button = this.contentEl.createEl("button", { text: "Queue" });
+		const button = this.contentEl.createEl("button", { text: this.button });
 		button.addEventListener("click", () => {
 			this.close();
 			this.onSubmit(input.value);
@@ -455,9 +689,9 @@ class VolvelleFetchUrlSettingTab extends PluginSettingTab {
 					}),
 			);
 		new Setting(containerEl)
-			.setName("Queue on link click")
+			.setName("Open or queue on link click")
 			.setDesc(
-				"A left click on an external link queues the URL instead of opening the browser. A click with a modifier key still opens the browser. Default: off.",
+				"A left click on an external link opens the fetched copy when the cache holds one, reports a pending fetch, and queues the URL otherwise. A click with a modifier key still opens the browser. Default: off.",
 			)
 			.addToggle((toggle) =>
 				toggle

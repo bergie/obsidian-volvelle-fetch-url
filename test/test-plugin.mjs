@@ -84,6 +84,7 @@ class FakeMenuItem {
 	constructor() {
 		this.title = "";
 		this.icon = "";
+		this.disabled = false;
 		this.onClickFn = null;
 	}
 	setTitle(title) {
@@ -94,12 +95,16 @@ class FakeMenuItem {
 		this.icon = icon;
 		return this;
 	}
+	setDisabled(disabled) {
+		this.disabled = disabled;
+		return this;
+	}
 	onClick(fn) {
 		this.onClickFn = fn;
 		return this;
 	}
 	async run() {
-		await this.onClickFn();
+		await this.onClickFn?.();
 	}
 }
 
@@ -306,10 +311,17 @@ const TABLE = [
 	"0c8b41cfdcb3c914\t4\tsys/book/the-odyssey/index.md",
 	"50ac440d5cf9e5dc\t1\tnotes/clippings/example.md",
 ].join("\n");
+/** https://example.com/example normalizes to this hash. */
+const EXAMPLE_HASH = "6a7ae9cd579e338a";
+/** TABLE plus the saved row the example URL resolves to. */
+const SAVED_TABLE = [
+	TABLE,
+	`${EXAMPLE_HASH}\t1\tnotes/clippings/example.md`,
+].join("\n");
 
 /**
  * @param {{ withSpooler?: boolean, table?: string }} [options]
- * @returns {Promise<{plugin: any, adapter: MockAdapter, file: TFile, listeners: Map<string, ((...args: any[]) => unknown)[]>, activeRef: {view: any}}>}
+ * @returns {Promise<{plugin: any, adapter: MockAdapter, file: TFile, listeners: Map<string, ((...args: any[]) => unknown)[]>, activeRef: {view: any}, opens: {link: string, source: string}[], noticesText: () => string[]}>}
  */
 async function makePlugin(options = {}) {
 	const adapter = new MockAdapter();
@@ -319,9 +331,20 @@ async function makePlugin(options = {}) {
 	const file = new TFile("notes/a.md");
 	/** @type {Map<string, ((...args: any[]) => unknown)[]>} */
 	const listeners = new Map();
+	/** @type {Map<string, ((...args: any[]) => unknown)[]>} */
+	const vaultListeners = new Map();
 	const activeRef = { view: null };
+	const opens = [];
 	const app = {
-		vault: { adapter },
+		vault: {
+			adapter,
+			on: (name, handler) => {
+				const arr = vaultListeners.get(name) ?? [];
+				arr.push(handler);
+				vaultListeners.set(name, arr);
+				return handler;
+			},
+		},
 		workspace: {
 			on: (name, handler) => {
 				const arr = listeners.get(name) ?? [];
@@ -330,12 +353,15 @@ async function makePlugin(options = {}) {
 				return handler;
 			},
 			getActiveViewOfType: () => activeRef.view,
+			openLinkText: async (link, source) => {
+				opens.push({ link, source });
+			},
 		},
 		commands: [],
 	};
 	const plugin = new bundle.default(app, { id: "volvelle-fetch-url" });
 	await plugin.onload();
-	return { plugin, adapter, file, listeners, activeRef };
+	return { plugin, adapter, file, listeners, vaultListeners, activeRef, opens };
 }
 
 // ---------------------------------------------------------------- tests
@@ -512,7 +538,7 @@ await test("prefill: extracts the first URL, stripping prose punctuation", () =>
 	);
 });
 
-await test("context menu: offers queueing when the line holds a URL", async () => {
+await test("context menu: Request fetch when the line holds an unsaved URL", async () => {
 	const { adapter, listeners, file } = await makePlugin({
 		withSpooler: true,
 		table: TABLE,
@@ -527,7 +553,7 @@ await test("context menu: offers queueing when the line holds a URL", async () =
 	};
 	for (const handler of handlers) handler(menu, editor, { file });
 	assert.equal(menu.items.length, 1);
-	assert.equal(menu.items[0].title, "Queue URL via spool");
+	assert.equal(menu.items[0].title, "Request fetch");
 	await menu.items[0].run();
 	const job = await adapter.read("spool/out/fetch/00000001.msg");
 	assert.ok(job.includes("\nurl: https://example.com/Path\n"));
@@ -609,7 +635,61 @@ await test("link click: interception stays off by default", async () => {
 	assert.equal(contentEl.handlers.size, 0);
 });
 
-await test("backend: gateway mode is reserved for absolute roots", async () => {
+// ------------------------------------------------------- open fetched copy
+
+await test("open: a saved URL opens its target in Obsidian", async () => {
+	const { plugin, adapter, opens } = await makePlugin({ table: SAVED_TABLE });
+	adapter.seedFile("notes/clippings/example.md", "# Example\n");
+	const opened = await plugin.openFetchedCopy("https://example.com/example");
+	assert.equal(opened, true);
+	assert.deepEqual(opens, [{ link: "notes/clippings/example.md", source: "" }]);
+});
+
+await test("open: a vault-relative working root prefixes the target", async () => {
+	const { plugin, adapter, opens } = await makePlugin();
+	plugin.settings.workingRoot = "volvelle";
+	plugin.rebuildBackend();
+	// The whole file contract lives under the working root: table and
+	// targets alike (makePlugin seeded nothing at the vault root).
+	adapter.seedFile("volvelle/var/cache/url.tsv", SAVED_TABLE);
+	adapter.seedFile("volvelle/notes/clippings/example.md", "# Example\n");
+	const opened = await plugin.openFetchedCopy("https://example.com/example");
+	assert.equal(opened, true);
+	assert.deepEqual(opens, [
+		{ link: "volvelle/notes/clippings/example.md", source: "" },
+	]);
+});
+
+await test("open: a stale row notices instead of creating a file", async () => {
+	const { plugin, opens } = await makePlugin({ table: SAVED_TABLE });
+	const opened = await plugin.openFetchedCopy("https://example.com/example");
+	assert.equal(opened, false);
+	assert.equal(opens.length, 0);
+	assert.equal(
+		notices.at(-1),
+		"Saved file missing: notes/clippings/example.md",
+	);
+});
+
+await test("open: a pending URL notices its state", async () => {
+	const { plugin, opens } = await makePlugin({
+		table: `${TABLE}\n950238c768c0d043\t8\tPENDING:950238c768c0d043`,
+	});
+	const opened = await plugin.openFetchedCopy("https://example.com/Path/");
+	assert.equal(opened, false);
+	assert.equal(opens.length, 0);
+	assert.equal(notices.at(-1), "Fetch pending");
+});
+
+await test("open: an unsaved URL notices", async () => {
+	const { plugin, opens } = await makePlugin({ table: TABLE });
+	const opened = await plugin.openFetchedCopy("https://example.com/other");
+	assert.equal(opened, false);
+	assert.equal(opens.length, 0);
+	assert.equal(notices.at(-1), "Not fetched yet: https://example.com/other");
+});
+
+await test("open: gateway-mode targets surface their path", async () => {
 	const backend = bundle.createBackend(
 		{ vault: { adapter: new MockAdapter() } },
 		{ workingRoot: "/tmp/volvelle-gateway" },
@@ -622,13 +702,214 @@ await test("backend: gateway mode is reserved for absolute roots", async () => {
 	);
 	assert.equal(vaultBackend.mode, "vault");
 	assert.equal(vaultBackend.vaultPath("notes/a.md"), "notes/a.md");
-	const relativeBackend = bundle.createBackend(
-		{ vault: { adapter: new MockAdapter() } },
-		{ workingRoot: "volvelle" },
-	);
-	assert.equal(relativeBackend.mode, "vault");
+});
+
+await test("link click: opens the fetched copy when saved", async () => {
+	const { plugin, adapter, activeRef, listeners, opens, file } =
+		await makePlugin({
+			withSpooler: true,
+			table: SAVED_TABLE,
+		});
+	plugin.settings.queueOnLinkClick = true;
+	adapter.seedFile("notes/clippings/example.md", "# Example\n");
+	const contentEl = new MockClickEl();
+	activeRef.view = { file, contentEl };
+	for (const handler of listeners.get("active-leaf-change") ?? []) handler();
+	const prevented = [];
+	const anchor = { getAttribute: () => "https://example.com/example" };
+	const event = {
+		target: { closest: () => anchor },
+		preventDefault: () => prevented.push(1),
+		stopPropagation: () => {},
+		metaKey: false,
+		ctrlKey: false,
+		shiftKey: false,
+		altKey: false,
+	};
+	await contentEl.fire("click", event);
+	assert.equal(prevented.length, 1);
+	assert.deepEqual(opens, [{ link: "notes/clippings/example.md", source: "" }]);
 	assert.equal(
-		relativeBackend.vaultPath("notes/a.md"),
-		"volvelle/notes/a.md",
+		[...adapter.files.keys()].filter((k) => k.endsWith(".msg")).length,
+		0,
 	);
+});
+
+await test("link click: a pending URL does not queue twice", async () => {
+	const { plugin, adapter, activeRef, listeners, opens, file } =
+		await makePlugin({
+			withSpooler: true,
+			table: `${TABLE}\n950238c768c0d043\t8\tPENDING:950238c768c0d043`,
+		});
+	plugin.settings.queueOnLinkClick = true;
+	const contentEl = new MockClickEl();
+	activeRef.view = { file, contentEl };
+	for (const handler of listeners.get("active-leaf-change") ?? []) handler();
+	const anchor = { getAttribute: () => "https://example.com/Path" };
+	const event = {
+		target: { closest: () => anchor },
+		preventDefault: () => {},
+		stopPropagation: () => {},
+		metaKey: false,
+		ctrlKey: false,
+		shiftKey: false,
+		altKey: false,
+	};
+	await contentEl.fire("click", event);
+	assert.equal(opens.length, 0);
+	assert.equal(notices.at(-1), "Fetch pending");
+	assert.equal(
+		[...adapter.files.keys()].filter((k) => k.endsWith(".msg")).length,
+		0,
+	);
+});
+
+await test("menu: Open local copy for a saved URL", async () => {
+	const { adapter, listeners, opens, file } = await makePlugin({
+		table: SAVED_TABLE,
+	});
+	adapter.seedFile("notes/clippings/example.md", "# Example\n");
+	const menu = new FakeMenu();
+	const editor = {
+		getSelection: () => "",
+		getCursor: () => ({ line: 0, ch: 0 }),
+		getLine: () => "see https://example.com/example here",
+	};
+	for (const handler of listeners.get("editor-menu") ?? []) {
+		handler(menu, editor, { file });
+	}
+	assert.equal(menu.items.length, 1);
+	assert.equal(menu.items[0].title, "Open local copy");
+	await menu.items[0].run();
+	assert.deepEqual(opens, [{ link: "notes/clippings/example.md", source: "" }]);
+	assert.equal(
+		[...adapter.files.keys()].filter((k) => k.endsWith(".msg")).length,
+		0,
+	);
+});
+
+await test("menu: a pending URL shows only the disabled marker", async () => {
+	const { adapter, listeners, file } = await makePlugin({
+		withSpooler: true,
+		table: `${TABLE}\n950238c768c0d043\t8\tPENDING:950238c768c0d043`,
+	});
+	const menu = new FakeMenu();
+	const editor = {
+		getSelection: () => "",
+		getCursor: () => ({ line: 0, ch: 0 }),
+		getLine: () => "see https://example.com/Path here",
+	};
+	for (const handler of listeners.get("editor-menu") ?? []) {
+		handler(menu, editor, { file });
+	}
+	assert.equal(menu.items.length, 1);
+	assert.equal(menu.items[0].title, "Fetch pending");
+	assert.equal(menu.items[0].disabled, true);
+	await menu.items[0].run();
+	assert.equal(
+		[...adapter.files.keys()].filter((k) => k.endsWith(".msg")).length,
+		0,
+	);
+});
+
+await test("menu: the cache follows url.tsv vault events", async () => {
+	const { plugin, adapter, listeners, vaultListeners, file } = await makePlugin(
+		{
+			table: TABLE,
+		},
+	);
+	// Stale cache: the gateway lands the saved row after the plugin read
+	// the table (a vault event is how the write surfaces).
+	adapter.seedFile("var/cache/url.tsv", SAVED_TABLE);
+	const menu = new FakeMenu();
+	const editor = {
+		getSelection: () => "",
+		getCursor: () => ({ line: 0, ch: 0 }),
+		getLine: () => "see https://example.com/example here",
+	};
+	for (const handler of listeners.get("editor-menu") ?? []) {
+		handler(menu, editor, { file });
+	}
+	assert.equal(menu.items[0].title, "Request fetch");
+
+	for (const handler of vaultListeners.get("modify") ?? []) {
+		handler({ path: "var/cache/url.tsv" });
+	}
+	await plugin.refreshRowCache();
+	const refreshed = new FakeMenu();
+	for (const handler of listeners.get("editor-menu") ?? []) {
+		handler(refreshed, editor, { file });
+	}
+	assert.equal(refreshed.items[0].title, "Open local copy");
+});
+
+await test("menu: a stale cache still notices honestly at click time", async () => {
+	const { adapter, listeners, file } = await makePlugin({
+		withSpooler: true,
+		table: TABLE,
+	});
+	adapter.seedFile("var/cache/url.tsv", SAVED_TABLE);
+	const menu = new FakeMenu();
+	const editor = {
+		getSelection: () => "",
+		getCursor: () => ({ line: 0, ch: 0 }),
+		getLine: () => "see https://example.com/example here",
+	};
+	for (const handler of listeners.get("editor-menu") ?? []) {
+		handler(menu, editor, { file });
+	}
+	assert.equal(menu.items[0].title, "Request fetch");
+	await menu.items[0].run();
+	assert.equal(notices.at(-1), "Already saved: notes/clippings/example.md");
+	assert.equal(
+		[...adapter.files.keys()].filter((k) => k.endsWith(".msg")).length,
+		0,
+	);
+});
+
+// ------------------------------------------------------------- url menu
+
+await test("url menu: long-press offers Request fetch for an unsaved URL", async () => {
+	const { adapter, listeners } = await makePlugin({
+		withSpooler: true,
+		table: TABLE,
+	});
+	const handlers = listeners.get("url-menu") ?? [];
+	assert.equal(handlers.length, 1);
+	const menu = new FakeMenu();
+	for (const handler of handlers) handler(menu, "https://example.com/Path");
+	assert.equal(menu.items.length, 1);
+	assert.equal(menu.items[0].title, "Request fetch");
+	await menu.items[0].run();
+	const job = await adapter.read("spool/out/fetch/00000001.msg");
+	assert.ok(job.includes("\nurl: https://example.com/Path\n"));
+	assert.ok(job.includes("\norigin_node: obsidian\n"));
+});
+
+await test("url menu: long-press offers Open local copy when saved", async () => {
+	const { adapter, listeners, opens } = await makePlugin({
+		table: SAVED_TABLE,
+	});
+	adapter.seedFile("notes/clippings/example.md", "# Example\n");
+	const menu = new FakeMenu();
+	for (const handler of listeners.get("url-menu") ?? []) {
+		handler(menu, "https://example.com/example");
+	}
+	assert.equal(menu.items.length, 1);
+	assert.equal(menu.items[0].title, "Open local copy");
+	await menu.items[0].run();
+	assert.deepEqual(opens, [{ link: "notes/clippings/example.md", source: "" }]);
+	assert.equal(
+		[...adapter.files.keys()].filter((k) => k.endsWith(".msg")).length,
+		0,
+	);
+});
+
+await test("url menu: no items for a non-Volvelle scheme", async () => {
+	const { listeners } = await makePlugin({ table: TABLE });
+	const menu = new FakeMenu();
+	for (const handler of listeners.get("url-menu") ?? []) {
+		handler(menu, "mailto:someone@example.com");
+	}
+	assert.equal(menu.items.length, 0);
 });
