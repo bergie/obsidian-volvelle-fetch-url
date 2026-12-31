@@ -608,3 +608,27 @@ await test("link click: interception stays off by default", async () => {
 	for (const handler of listeners.get("active-leaf-change") ?? []) handler();
 	assert.equal(contentEl.handlers.size, 0);
 });
+
+await test("backend: gateway mode is reserved for absolute roots", async () => {
+	const backend = bundle.createBackend(
+		{ vault: { adapter: new MockAdapter() } },
+		{ workingRoot: "/tmp/volvelle-gateway" },
+	);
+	assert.equal(backend.mode, "gateway");
+	assert.equal(backend.vaultPath("web/abc/body.md"), null);
+	const vaultBackend = bundle.createBackend(
+		{ vault: { adapter: new MockAdapter() } },
+		{ workingRoot: "" },
+	);
+	assert.equal(vaultBackend.mode, "vault");
+	assert.equal(vaultBackend.vaultPath("notes/a.md"), "notes/a.md");
+	const relativeBackend = bundle.createBackend(
+		{ vault: { adapter: new MockAdapter() } },
+		{ workingRoot: "volvelle" },
+	);
+	assert.equal(relativeBackend.mode, "vault");
+	assert.equal(
+		relativeBackend.vaultPath("notes/a.md"),
+		"volvelle/notes/a.md",
+	);
+});
