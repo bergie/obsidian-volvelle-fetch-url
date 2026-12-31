@@ -1,6 +1,6 @@
 {
 	"name": "obsidian-volvelle-fetch-url",
-	"version": "0.2.0",
+	"version": "0.3.0",
 	"description": "Volvelle deferred fetch for Obsidian: queue URLs into the spool for gateway retrieval",
 	"license": "EUPL-1.2",
 	"type": "module",

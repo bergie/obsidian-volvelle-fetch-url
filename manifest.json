@@ -1,7 +1,7 @@
 {
   "id": "volvelle-fetch-url",
   "name": "Volvelle Fetch URL",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "minAppVersion": "1.7.2",
   "description": "Queue an arbitrary URL for the Volvelle read-later pipeline: one spool job, one PENDING url.tsv row, and a reversible notice.",
   "author": "bergie",

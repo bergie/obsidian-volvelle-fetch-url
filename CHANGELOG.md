@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.3.0] - 2027-01-01
+
 ### Added
 
 - One Volvelle action per link, chosen from the `var/cache/url.tsv` state: `Open local copy` for a saved URL (prio 1–4, opens the target file natively), a disabled `Fetch pending` marker for a queued row, and `Request fetch` for a miss or tombstone (§5.8 re-enqueue). The action appears in the external-URL context menu (`url-menu`, Obsidian ≥1.5.1 — mobile long-press and desktop right-click on a rendered link), in the editor context menu, and as the `Open local copy of URL` command with a prompt.
